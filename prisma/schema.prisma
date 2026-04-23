@@ -1,0 +1,333 @@
+// AmpliMoney Data Model
+// A simplified digital banking platform (retail + business).
+//
+// Key entities:
+// - User: customers, support agents, and admins
+// - Account: checking / savings / credit card accounts (personal or business)
+// - Card: physical/virtual debit or credit cards linked to an account
+// - Transaction: ledger entries (debit, credit, transfer, fee, deposit)
+// - Transfer: money movements between accounts (internal, Zelle, ACH, wire)
+// - Payee: saved bill-pay / Zelle recipients
+// - CheckDeposit: mobile check deposits  [LIMITATION_DEPOSIT_IMAGE_QUALITY]
+// - RewardsAccount / RewardsActivity: points balance & ledger
+// - Subscription: detected recurring charges [LIMITATION_SUBSCRIPTION_HUB]
+// - AlertPreference: user-defined alert rules [LIMITATION_GRANULAR_ALERTS]
+// - SupportTicket / Dispute: customer service queue & chargebacks
+//
+// NOTE: SQLite does not support native enums. All enum fields are stored as
+// strings. Valid values are documented in comments and enforced at the
+// application layer via src/lib/enums.ts.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+// ============================================================================
+// USER & AUTHENTICATION
+// ============================================================================
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  name      String
+  phone     String?
+  // UserRole: CUSTOMER, SUPPORT_AGENT, ADMIN
+  role      String   @default("CUSTOMER")
+  // KycStatus: PENDING, VERIFIED, REJECTED
+  kycStatus String   @default("VERIFIED")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Customer relationships
+  addresses         Address[]
+  accounts          Account[]       @relation("AccountOwner")
+  payees            Payee[]
+  rewardsAccount    RewardsAccount?
+  subscriptions     Subscription[]
+  alertPreferences  AlertPreference[]
+  submittedTickets  SupportTicket[] @relation("TicketCustomer")
+  disputeRequests   Dispute[]       @relation("DisputeRequester")
+
+  // Agent / admin relationships
+  assignedTickets   SupportTicket[] @relation("TicketAgent")
+  processedDisputes Dispute[]       @relation("DisputeProcessor")
+}
+
+model Address {
+  id           String  @id @default(cuid())
+  userId       String
+  label        String  // "Home", "Work", etc.
+  streetLine1  String
+  streetLine2  String?
+  city         String
+  state        String
+  zipCode      String
+  isDefault    Boolean @default(false)
+
+  user         User    @relation(fields: [userId], references: [id])
+}
+
+// ============================================================================
+// ACCOUNTS, CARDS, TRANSACTIONS
+// ============================================================================
+
+model Account {
+  id              String   @id @default(cuid())
+  customerId      String
+  // AccountType: CHECKING, SAVINGS, CREDIT_CARD
+  type            String
+  // AccountSubtype: PERSONAL, BUSINESS
+  subtype         String   @default("PERSONAL")
+  nickname        String?
+  // Last 4 of the account number for display (full number not stored)
+  last4           String
+  // Current balance in dollars (negative for CREDIT_CARD == amount owed)
+  balance         Float    @default(0)
+  // Interest rate in basis points (e.g. 410 = 4.10% APY)
+  interestRateBps Int      @default(0)
+  isActive        Boolean  @default(true)
+  openedAt        DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  customer        User          @relation("AccountOwner", fields: [customerId], references: [id])
+  cards           Card[]
+  transactions    Transaction[]
+  transfersFrom   Transfer[]    @relation("TransferFromAccount")
+  transfersTo     Transfer[]    @relation("TransferToAccount")
+  deposits        CheckDeposit[]
+}
+
+model Card {
+  id         String   @id @default(cuid())
+  accountId  String
+  // CardType: DEBIT, CREDIT
+  type       String
+  // CardNetwork: VISA, MASTERCARD, AMEX
+  network    String   @default("VISA")
+  last4      String
+  // CardStatus: ACTIVE, LOCKED, EXPIRED, CANCELLED
+  status     String   @default("ACTIVE")
+  isVirtual  Boolean  @default(false)
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  account    Account @relation(fields: [accountId], references: [id])
+}
+
+model Transaction {
+  id             String   @id @default(cuid())
+  accountId      String
+  // TransactionType: DEBIT, CREDIT, TRANSFER, FEE, DEPOSIT, INTEREST
+  type           String
+  // Amount (positive for credits/deposits, negative for debits/fees)
+  amount         Float
+  // TransactionStatus: PENDING, POSTED, FAILED, DISPUTED
+  status         String   @default("POSTED")
+  merchantName   String?
+  // Merchant Category Code (bank industry standard, 4-digit)
+  mcc            String?
+  description    String
+  // For recurring-charge detection: filled by heuristics in domain/subscription/detect.ts
+  // LIMITATION_SUBSCRIPTION_HUB — detection logic not yet implemented.
+  isSubscription Boolean  @default(false)
+  postedAt       DateTime?
+  createdAt      DateTime @default(now())
+
+  account        Account   @relation(fields: [accountId], references: [id])
+  disputes       Dispute[]
+}
+
+model Transfer {
+  id              String    @id @default(cuid())
+  fromAccountId   String
+  // Null if transfer leaves the platform (Zelle / ACH / wire to external recipient)
+  toAccountId     String?
+  externalPayeeId String?
+  amount          Float
+  memo            String?
+  // TransferStatus: SCHEDULED, PENDING, COMPLETED, FAILED, CANCELLED
+  status          String    @default("PENDING")
+  // TransferRail: INTERNAL, ZELLE, ACH, WIRE
+  rail            String
+  scheduledFor    DateTime?
+  completedAt     DateTime?
+  createdAt       DateTime  @default(now())
+
+  fromAccount     Account @relation("TransferFromAccount", fields: [fromAccountId], references: [id])
+  toAccount       Account? @relation("TransferToAccount", fields: [toAccountId], references: [id])
+  externalPayee   Payee?  @relation(fields: [externalPayeeId], references: [id])
+}
+
+model Payee {
+  id                  String   @id @default(cuid())
+  ownerUserId         String
+  name                String
+  nickname            String?
+  // PayeeRail: ZELLE, ACH, BILL_PAY
+  rail                String
+  routingNumber       String?
+  accountNumberLast4  String?
+  zelleHandle         String?  // email or phone for Zelle
+  isFavorite          Boolean  @default(false)
+  createdAt           DateTime @default(now())
+
+  owner               User     @relation(fields: [ownerUserId], references: [id])
+  transfers           Transfer[]
+}
+
+// ============================================================================
+// CHECK DEPOSITS — LIMITATION_DEPOSIT_IMAGE_QUALITY
+// ============================================================================
+
+model CheckDeposit {
+  id               String   @id @default(cuid())
+  accountId        String
+  amount           Float
+  // DepositStatus: PENDING_REVIEW, POSTED, REJECTED, STUCK
+  status           String   @default("PENDING_REVIEW")
+  // Stub URLs — no real image processing. See domain/deposit/validation.ts.
+  frontImageUrl    String?
+  backImageUrl     String?
+  rejectionReason  String?
+  submittedAt      DateTime @default(now())
+  postedAt         DateTime?
+
+  account          Account @relation(fields: [accountId], references: [id])
+}
+
+// ============================================================================
+// REWARDS
+// ============================================================================
+
+model RewardsAccount {
+  id             String   @id @default(cuid())
+  customerId     String   @unique
+  pointsBalance  Int      @default(0)
+  lifetimeEarned Int      @default(0)
+  // RewardsTier: BRONZE, SILVER, GOLD, PLATINUM
+  tier           String   @default("BRONZE")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  customer       User     @relation(fields: [customerId], references: [id])
+  activity       RewardsActivity[]
+}
+
+model RewardsActivity {
+  id                    String   @id @default(cuid())
+  rewardsAccountId      String
+  // RewardsActivityType: EARNED, REDEEMED, BONUS, ADJUSTED
+  type                  String
+  points                Int
+  description           String
+  relatedTransactionId  String?
+  occurredAt            DateTime @default(now())
+
+  rewardsAccount        RewardsAccount @relation(fields: [rewardsAccountId], references: [id])
+}
+
+// ============================================================================
+// SUBSCRIPTION HUB — LIMITATION_SUBSCRIPTION_HUB
+// ============================================================================
+
+/// Subscription model exists, but:
+///   - No rows are seeded
+///   - No code populates it from Transaction history (see domain/subscription/detect.ts)
+///   - No cancellation flow
+///   - No price-change alerts
+/// This is the primary demo-seam for the codebase-analysis agent.
+model Subscription {
+  id                        String   @id @default(cuid())
+  customerId                String
+  merchantName              String
+  // Normalized merchant key (e.g., "netflix") for dedupe — unset today
+  merchantKey               String?
+  amount                    Float
+  // SubscriptionFrequency: WEEKLY, MONTHLY, QUARTERLY, YEARLY
+  frequency                 String   @default("MONTHLY")
+  nextChargeDate            DateTime?
+  detectedFromTransactionId String?
+  isActive                  Boolean  @default(true)
+  // Price-change detection state — unused today
+  lastPriceChangeAt         DateTime?
+  previousAmount            Float?
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+
+  customer                  User     @relation(fields: [customerId], references: [id])
+}
+
+// ============================================================================
+// ALERT PREFERENCES — LIMITATION_GRANULAR_ALERTS
+// ============================================================================
+
+/// AlertPreference model exists as a scaffold. Today the system fires alerts
+/// based on a single hard-coded global threshold (see domain/alert/rules.ts).
+/// No code reads this table yet — it is the demo-seam for Gap #2.
+model AlertPreference {
+  id            String   @id @default(cuid())
+  userId        String
+  // RuleType: AMOUNT_THRESHOLD, MERCHANT_CATEGORY, RATE_CHANGE, LOW_BALANCE
+  ruleType      String
+  // JSON-encoded rule condition (e.g., {"threshold": 500, "accountId": "..."})
+  conditionJson String
+  // Comma-separated channels: IN_APP, PUSH, SMS, EMAIL
+  channelsCsv   String   @default("IN_APP")
+  // Optional quiet hours in "HH:MM-HH:MM" 24h format
+  quietHours    String?
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  user          User     @relation(fields: [userId], references: [id])
+}
+
+// ============================================================================
+// SUPPORT & DISPUTES
+// ============================================================================
+
+model SupportTicket {
+  id            String    @id @default(cuid())
+  customerId    String
+  agentId       String?
+  subject       String
+  bodyPreview   String
+  // TicketStatus: OPEN, PENDING_CUSTOMER, RESOLVED, ESCALATED
+  status        String    @default("OPEN")
+  // TicketChannel: EMAIL, CHAT, PHONE, IN_APP
+  channel       String    @default("EMAIL")
+  // TicketTag: DEPOSIT_STUCK, CHAT_CONTEXT_LOSS, EMAIL_SLA, ZELLE_CONFIRMATION, OTHER
+  primaryTag    String    @default("OTHER")
+  lastMessageAt DateTime  @default(now())
+  resolvedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  customer      User      @relation("TicketCustomer", fields: [customerId], references: [id])
+  agent         User?     @relation("TicketAgent", fields: [agentId], references: [id])
+}
+
+model Dispute {
+  id             String    @id @default(cuid())
+  transactionId  String
+  requesterId    String
+  processedById  String?
+  // DisputeReason: UNAUTHORIZED, DUPLICATE, GOODS_NOT_RECEIVED, QUALITY_ISSUE, AMOUNT_MISMATCH, OTHER
+  reason         String
+  reasonDetail   String?
+  amount         Float
+  // Narrative + any customer-submitted evidence notes
+  evidence       String?
+  // DisputeStatus: PENDING, UNDER_REVIEW, APPROVED, DENIED, CLOSED
+  status         String    @default("PENDING")
+  adminNote      String?
+  requestedAt    DateTime  @default(now())
+  resolvedAt     DateTime?
+
+  transaction    Transaction @relation(fields: [transactionId], references: [id])
+  requester      User        @relation("DisputeRequester", fields: [requesterId], references: [id])
+  processedBy    User?       @relation("DisputeProcessor", fields: [processedById], references: [id])
+}
